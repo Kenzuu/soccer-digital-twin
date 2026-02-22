@@ -1,0 +1,16 @@
+# FIFA標準ピッチ寸法定義
+pitch:
+  length_m: 105.0
+  width_m: 68.0
+  # ゴールエリア
+  goal_area_length: 5.5
+  goal_area_width: 18.32
+  # ペナルティエリア
+  penalty_area_length: 16.5
+  penalty_area_width: 40.32
+  # センターサークル半径
+  center_circle_radius: 9.15
+  # ペナルティスポット
+  penalty_spot_distance: 11.0
+  # コーナーアーク半径
+  corner_arc_radius: 1.0

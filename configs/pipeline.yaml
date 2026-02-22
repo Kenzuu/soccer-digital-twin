@@ -1,0 +1,50 @@
+# Soccer Digital Twin Pipeline Configuration
+
+# === 入力設定 ===
+input:
+  video_path: "../../テスト用動画/埼玉トリム版.mov"
+  frame_skip: 0
+  max_frames: null
+
+# === フィールド登録 ===
+field_registration:
+  line_detector: "scale_lsd"
+  homography_method: "kornia_line_dlt"
+  ransac_backend: "superansac"
+  camera_model: "homography"
+  temporal_smoothing: "kalman"
+  homography_guard_threshold: 500.0   # Phase 1: ゆるめに設定（Phase 2でカルマンフィルタ後に締める）
+
+# === 物体検出 ===
+detection:
+  model: "rf_detr"
+  weights: "models/object_detection/rf_detr_base.pth"
+  confidence_threshold_player: 0.5
+  confidence_threshold_ball: 0.3
+  input_size: [640, 640]
+  device: "mps"   # Mac: MPS (Apple Silicon GPU) / Linux CUDA 環境では "cuda" に変更
+
+# === トラッキング ===
+tracking:
+  method: "bytetrack"
+  max_lost_frames: 30
+
+# === 座標変換 ===
+projection:
+  pitch_length_m: 105.0
+  pitch_width_m: 68.0
+  out_of_bounds_margin_m: 5.0
+
+# === 可視化 ===
+visualization:
+  minimap_scale: 10
+  player_radius: 5
+  ball_radius: 3
+  show_track_id: true
+  show_timestamp: true
+  output_format: "mp4"
+  output_dir: "output/"
+
+# === 研究プラグイン（デフォルトOFF）===
+research_plugins:
+  enable: false
