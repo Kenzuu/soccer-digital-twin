@@ -16,10 +16,19 @@ from src.visualization.pitch_template import create_pitch_template
 logger = logging.getLogger(__name__)
 
 # 描画色（BGR）
-COLOR_PLAYER = (60, 60, 220)    # 赤系（暫定、チーム分類前）
-COLOR_BALL = (0, 220, 220)      # 黄色系
+COLOR_PLAYER = (60, 60, 220)       # 赤系（チーム分類前 / unknown）
+COLOR_PLAYER_HOME = (220, 60, 60)  # 青（ホーム）
+COLOR_PLAYER_AWAY = (60, 60, 220)  # 赤（アウェイ）
+COLOR_BALL = (0, 220, 220)         # 黄色系
 COLOR_TEXT = (255, 255, 255)
 COLOR_TIMESTAMP = (200, 200, 200)
+
+# チームラベル → 描画色 マッピング
+_TEAM_COLOR_MAP = {
+    "home": COLOR_PLAYER_HOME,
+    "away": COLOR_PLAYER_AWAY,
+    "unknown": COLOR_PLAYER,
+}
 
 
 class MinimapRenderer:
@@ -56,7 +65,10 @@ class MinimapRenderer:
             if det["class"] == "ball":
                 cv2.circle(canvas, (px, py), self.cfg.ball_radius, COLOR_BALL, -1)
             else:
-                cv2.circle(canvas, (px, py), self.cfg.player_radius, COLOR_PLAYER, -1)
+                # チームラベルに応じて色を切り替え（Phase 2 Day 5–6）
+                team = det.get("team", "unknown")
+                color = _TEAM_COLOR_MAP.get(team, COLOR_PLAYER)
+                cv2.circle(canvas, (px, py), self.cfg.player_radius, color, -1)
                 if self.cfg.show_track_id and det.get("track_id") is not None:
                     cv2.putText(
                         canvas, str(det["track_id"]),

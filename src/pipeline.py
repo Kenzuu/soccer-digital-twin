@@ -31,6 +31,7 @@ class DigitalTwinPipeline:
         self._tracker = None
         self._projector = None
         self._renderer = None
+        self._team_classifier = None  # Phase 2 Day 5–6
 
     @classmethod
     def from_config(cls, config_path: str = "configs/pipeline.yaml") -> "DigitalTwinPipeline":
@@ -59,6 +60,10 @@ class DigitalTwinPipeline:
         # Stage 5: 可視化
         from src.visualization.minimap_renderer import MinimapRenderer
         self._renderer = MinimapRenderer(self.cfg.visualization)
+
+        # Phase 2 Day 5–6: チーム分類器
+        from src.detection.team_classifier import TeamClassifier
+        self._team_classifier = TeamClassifier(self.cfg.team_classifier)
 
         logger.info("初期化完了")
 
@@ -168,6 +173,10 @@ class DigitalTwinPipeline:
 
         # Stage 2B: トラッキング
         tracked = self._tracker.update(raw_detections)
+
+        # Phase 2 Day 5–6: チーム分類（座標変換前に実施）
+        if self._team_classifier is not None:
+            tracked = self._team_classifier.classify(frame, tracked)
 
         # Stage 3: 座標変換
         for det in tracked:

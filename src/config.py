@@ -50,6 +50,17 @@ class ProjectionConfig:
 
 
 @dataclass
+class TeamClassifierConfig:
+    """チーム分類器の設定"""
+    n_clusters: int = 2                 # クラスタ数（ホーム/アウェイ）
+    fit_frames: int = 5                 # フィッティングを開始するフレーム数
+    jersey_top_ratio: float = 0.30      # ジャージ領域の上端（bbox高さの割合）
+    jersey_bot_ratio: float = 0.65      # ジャージ領域の下端（bbox高さの割合）
+    min_bbox_height: int = 40           # 最小bbox高さ（これ以下は特徴量抽出をスキップ）
+    hue_bins: int = 18                  # Hueヒストグラムのビン数
+
+
+@dataclass
 class VisualizationConfig:
     minimap_scale: int = 10
     player_radius: int = 5
@@ -69,6 +80,7 @@ class PipelineConfig:
     tracking: TrackingConfig = field(default_factory=TrackingConfig)
     projection: ProjectionConfig = field(default_factory=ProjectionConfig)
     visualization: VisualizationConfig = field(default_factory=VisualizationConfig)
+    team_classifier: TeamClassifierConfig = field(default_factory=TeamClassifierConfig)
 
 
 def load_config(config_path: str | Path = "configs/pipeline.yaml") -> PipelineConfig:
