@@ -97,15 +97,19 @@ class TestExtractJerseyFeature:
         assert feat.ndim == 1
 
     def test_feature_has_correct_shape(self):
-        """特徴量の shape が hue_bins に一致すること"""
+        """特徴量の shape が feature_dim に一致すること（Day 7–8: H+S+ショーツ対応）"""
         from src.config import TeamClassifierConfig
-        cfg = TeamClassifierConfig(hue_bins=18)
         from src.detection.team_classifier import TeamClassifier
-        clf = TeamClassifier(cfg)
+        # Hue のみ（use_saturation=False, use_shorts=False）で shape=(18,) を確認
+        cfg_hue_only = TeamClassifierConfig(
+            hue_bins=18, use_saturation=False, use_shorts=False
+        )
+        clf = TeamClassifier(cfg_hue_only)
         frame = _make_frame_uniform_color(200, 200, (100, 150, 200))
         feat = clf.extract_jersey_feature(frame, (10, 10, 90, 110))
         assert feat is not None
-        assert feat.shape == (18,)
+        assert feat.shape == (clf.feature_dim,)
+        assert feat.shape == (18,)  # Hue のみ
 
     def test_feature_is_normalized(self):
         """特徴量の合計が約 1.0 であること（L1 正規化）"""

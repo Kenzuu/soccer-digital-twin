@@ -32,6 +32,7 @@ class DigitalTwinPipeline:
         self._projector = None
         self._renderer = None
         self._team_classifier = None  # Phase 2 Day 5–6
+        self._ball_interpolator = None  # Phase 2 Day 7–8
 
     @classmethod
     def from_config(cls, config_path: str = "configs/pipeline.yaml") -> "DigitalTwinPipeline":
@@ -64,6 +65,10 @@ class DigitalTwinPipeline:
         # Phase 2 Day 5–6: チーム分類器
         from src.detection.team_classifier import TeamClassifier
         self._team_classifier = TeamClassifier(self.cfg.team_classifier)
+
+        # Phase 2 Day 7–8: ボール位置補間器
+        from src.detection.ball_interpolator import BallInterpolator
+        self._ball_interpolator = BallInterpolator(self.cfg.ball_interpolator)
 
         logger.info("初期化完了")
 
@@ -186,6 +191,11 @@ class DigitalTwinPipeline:
                     pitch_m = self._projector.project(foot_px, H)
                     det["pitch_m"] = pitch_m
             result["detections"].append(det)
+
+        # Phase 2 Day 7–8: ボール位置補間
+        if self._ball_interpolator is not None:
+            from src.detection.ball_interpolator import apply_ball_interpolation
+            result = apply_ball_interpolation(result, self._ball_interpolator)
 
         # Stage 5: ミニマップ描画用にデータを渡す（描画は write_video でまとめて行う）
         result["minimap"] = self._renderer.render_frame(result)

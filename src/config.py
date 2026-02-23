@@ -51,13 +51,31 @@ class ProjectionConfig:
 
 @dataclass
 class TeamClassifierConfig:
-    """チーム分類器の設定"""
+    """チーム分類器の設定（Phase 2 Day 7–8 拡張済み）"""
     n_clusters: int = 2                 # クラスタ数（ホーム/アウェイ）
     fit_frames: int = 5                 # フィッティングを開始するフレーム数
     jersey_top_ratio: float = 0.30      # ジャージ領域の上端（bbox高さの割合）
     jersey_bot_ratio: float = 0.65      # ジャージ領域の下端（bbox高さの割合）
     min_bbox_height: int = 40           # 最小bbox高さ（これ以下は特徴量抽出をスキップ）
     hue_bins: int = 18                  # Hueヒストグラムのビン数
+    # Phase 2 Day 7–8: マルチチャンネル特徴量
+    use_saturation: bool = True         # Saturation チャンネルも使用（白/黒ユニフォーム対応）
+    sat_bins: int = 8                   # Saturation ヒストグラムのビン数
+    use_shorts: bool = True             # ショーツ（下半身）領域も特徴量に含める
+    shorts_top_ratio: float = 0.65      # ショーツ領域の上端（jersey_bot_ratio に等しい）
+    shorts_bot_ratio: float = 0.90      # ショーツ領域の下端
+    # Phase 2 Day 7–8: 時系列ラベル平滑化
+    label_smoothing_window: int = 10    # 多数決に使う直近フレーム数（0 で無効）
+
+
+@dataclass
+class BallInterpolatorConfig:
+    """ボール位置補間器の設定"""
+    max_lost_frames: int = 10           # これ以上失われたら補間しない
+    history_size: int = 3               # 速度計算に使う過去フレーム数（1 なら静止補間）
+    pitch_length_m: float = 105.0       # クランプ用ピッチ長
+    pitch_width_m: float = 68.0         # クランプ用ピッチ幅
+    margin_m: float = 5.0               # クランプ余白（m）
 
 
 @dataclass
@@ -81,6 +99,7 @@ class PipelineConfig:
     projection: ProjectionConfig = field(default_factory=ProjectionConfig)
     visualization: VisualizationConfig = field(default_factory=VisualizationConfig)
     team_classifier: TeamClassifierConfig = field(default_factory=TeamClassifierConfig)
+    ball_interpolator: BallInterpolatorConfig = field(default_factory=BallInterpolatorConfig)
 
 
 def load_config(config_path: str | Path = "configs/pipeline.yaml") -> PipelineConfig:
