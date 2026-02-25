@@ -32,6 +32,10 @@ except ImportError:
 from src.config import FieldRegistrationConfig
 from src.field_registration.line_detector import LineDetector, LineSegment
 from src.field_registration.keypoint_extractor import KeypointExtractor
+from src.field_registration.semantic_keypoint_extractor import (
+    CorrespondencePair,
+    SemanticKeypointExtractor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +83,14 @@ class HomographyEstimator:
         "pen_right_br":  np.array([105.0, 54.16]),
     }
 
-    # EMA 平滑化の係数（alpha=1.0 で平滑化なし、0.3 で強めの平滑化）
-    # Phase 2: 0.3 を使用。Phase 1 で不安定だったフレーム間変動を抑制。
-    EMA_ALPHA: float = 0.3
+    # EMA 平滑化の係数（古典的手法デフォルト）
+    # Phase 2 Day 17: DL セマンティックパスでは信頼度に応じて動的に変更
+    EMA_ALPHA: float = 0.3          # 古典的手法: 固定 0.3
+    EMA_ALPHA_DL_HIGH: float = 0.5  # DL 高信頼（conf>0.7）: より素早く追従
+    EMA_ALPHA_DL_MID:  float = 0.35 # DL 中信頼（conf>0.4）
+    EMA_ALPHA_DL_LOW:  float = 0.2  # DL 低信頼（conf≤0.4）: 保守的
+    # DL セマンティック reprojection error の上限 [m]（これ以上ならリジェクト）
+    MAX_REPROJECTION_ERROR_M: float = 5.0
 
     # アダプティブガード: 連続ガード失敗ストリークの閾値
     # GUARD_RELAX_STREAK フレーム以上連続失敗 → 基本閾値 × 3 に緩和
@@ -193,27 +202,25 @@ class HomographyEstimator:
     # EMA 平滑化
     # ──────────────────────────────────────────────────────────────
 
-    def _apply_ema(self, H_new: np.ndarray) -> np.ndarray:
+    def _apply_ema(
+        self, H_new: np.ndarray, alpha: Optional[float] = None
+    ) -> np.ndarray:
         """
         指数移動平均（EMA）で H 行列を平滑化する。
 
-        初回フレームは H_new をそのまま採用。
-        2 フレーム目以降:
-            H_smooth = alpha * H_new + (1 - alpha) * H_prev_smooth
-
-        alpha=0.3 は「新しいフレームを 30% 採用し、過去の平均を 70% 保持」する
-        強めの平滑化。カメラが静止している区間では安定し、
-        パンニング時は数フレームかけてゆっくり追従する。
+        Day 17: DL セマンティックパスでは信頼度に応じて alpha を変更可能。
+          - alpha=0.5 (DL高信頼): 素早く新 H に追従
+          - alpha=0.3 (古典的デフォルト): 強めの平滑化
+          - alpha=0.2 (DL低信頼): 保守的
 
         Returns:
             EMA 平滑化済みの H (3×3, float64)
         """
         if self._smooth_H is None:
-            # 初回: 平滑化値を初期化
             self._smooth_H = H_new.copy()
         else:
-            alpha = self.EMA_ALPHA
-            self._smooth_H = alpha * H_new + (1.0 - alpha) * self._smooth_H
+            a = alpha if alpha is not None else self.EMA_ALPHA
+            self._smooth_H = a * H_new + (1.0 - a) * self._smooth_H
         return self._smooth_H.copy()
 
     def _adaptive_guard_threshold(self) -> float:
@@ -234,6 +241,228 @@ class HomographyEstimator:
         elif self._guard_fail_streak >= self.GUARD_RELAX_STREAK:
             return base * 3.0
         return base
+
+    def estimate_from_semantic_pairs(
+        self,
+        pairs: List[CorrespondencePair],
+        fallback_frame: Optional[np.ndarray] = None,
+    ) -> Tuple[Optional[np.ndarray], float, int]:
+        """
+        セマンティックキーポイント対応点から H を推定する（Phase 2 Day 9-10）。
+
+        古典的な RANSAC + ライン交点の代わりに、DL セグメンテーションで得られた
+        (画像座標, ピッチ座標) ペアを直接使って DLT を実行する。
+
+        DL 推定失敗時は fallback_frame が与えられていれば古典的手法にフォールバック。
+
+        Args:
+            pairs:          [(img_pt, pitch_pt), ...] 対応点ペア
+            fallback_frame: フォールバック用 BGR フレーム（省略可）
+
+        Returns:
+            (H, confidence, num_inliers) ※ 既存の estimate() と同じフォーマット
+        """
+        # 十分な対応点がない場合はフォールバック
+        if len(pairs) < 4:
+            logger.debug(
+                f"estimate_from_semantic_pairs: 対応点不足 ({len(pairs)}点)"
+                " → 古典的手法へフォールバック"
+            )
+            if fallback_frame is not None:
+                return self.estimate(fallback_frame)
+            return self._prev_H, 0.0, 0
+
+        # src: 画像座標, dst: ピッチ座標
+        src_pts = [[p[0][0], p[0][1]] for p in pairs]
+        dst_pts = [[p[1][0], p[1][1]] for p in pairs]
+
+        H_raw = self._compute_dlt(src_pts, dst_pts)
+
+        if H_raw is None:
+            logger.debug("estimate_from_semantic_pairs: DLT 失敗")
+            if fallback_frame is not None:
+                return self.estimate(fallback_frame)
+            return self._prev_H, 0.0, 0
+
+        # RANSAC で外れ値を除いた精緻化
+        H_refined, n_inliers = self._ransac_refine(H_raw, pairs)
+        if H_refined is None:
+            H_refined = H_raw
+            n_inliers = self._count_inliers(H_raw, pairs)
+
+        # ホモグラフィガードチェック
+        if self._prev_H is not None:
+            diff = float(np.linalg.norm(H_refined - self._prev_H, "fro"))
+            effective_threshold = self._adaptive_guard_threshold()
+            if diff > effective_threshold:
+                self._guard_fail_streak += 1
+                logger.warning(
+                    f"semantic H 変動大 (Frobenius={diff:.1f},"
+                    f" threshold={effective_threshold:.0f},"
+                    f" streak={self._guard_fail_streak})。前フレームを使用。"
+                )
+                if fallback_frame is not None:
+                    return self.estimate(fallback_frame)
+                return self._prev_H, 0.0, 0
+            else:
+                if self._guard_fail_streak >= self.GUARD_PAN_STREAK:
+                    logger.info("semantic: カメラパン回復 → EMA リセット")
+                    self._smooth_H = None
+                self._guard_fail_streak = 0
+        else:
+            self._guard_fail_streak = 0
+
+        # ── Day 17: reprojection error バリデーション ──
+        reproj_err = self._compute_reprojection_error(H_refined, pairs)
+        if reproj_err > self.MAX_REPROJECTION_ERROR_M:
+            logger.warning(
+                f"semantic H: 再投影誤差過大 ({reproj_err:.2f}m > "
+                f"{self.MAX_REPROJECTION_ERROR_M:.1f}m) → 古典的手法フォールバック"
+            )
+            if fallback_frame is not None:
+                return self.estimate(fallback_frame)
+            return self._prev_H, 0.0, 0
+
+        self._prev_H = H_refined
+        confidence = min(1.0, n_inliers / 8.0)
+
+        # ── Day 17: 信頼度連動 EMA ──
+        if confidence > 0.7:
+            ema_alpha = self.EMA_ALPHA_DL_HIGH   # 0.5: DL高信頼 → 素早く追従
+        elif confidence > 0.4:
+            ema_alpha = self.EMA_ALPHA_DL_MID    # 0.35
+        else:
+            ema_alpha = self.EMA_ALPHA_DL_LOW    # 0.2: 保守的
+
+        smoothed_H = self._apply_ema(H_refined, alpha=ema_alpha)
+
+        logger.info(
+            f"estimate_from_semantic_pairs: H 推定成功"
+            f" pairs={len(pairs)} inliers={n_inliers} conf={confidence:.2f}"
+            f" reproj={reproj_err:.2f}m ema_alpha={ema_alpha:.2f}"
+        )
+        return smoothed_H, confidence, n_inliers
+
+    def _compute_reprojection_error(
+        self,
+        H: np.ndarray,
+        pairs: List[CorrespondencePair],
+    ) -> float:
+        """
+        対応点の再投影誤差の平均 [m] を計算する（Day 17 DL品質バリデーション用）。
+
+        H を使って画像座標 → ピッチ座標に変換し、実際のピッチ座標との
+        ユークリッド距離の平均を返す。
+
+        Returns:
+            平均再投影誤差 [m]（pairs が空の場合は 0.0）
+        """
+        if not pairs:
+            return 0.0
+        errors = []
+        for img_pt, pitch_pt in pairs:
+            px = np.array([img_pt[0], img_pt[1], 1.0], dtype=np.float64)
+            projected = H @ px
+            if abs(projected[2]) < 1e-8:
+                continue
+            pred = projected[:2] / projected[2]
+            err = float(np.linalg.norm(pred - np.array(pitch_pt)))
+            errors.append(err)
+        return float(np.mean(errors)) if errors else 0.0
+
+    def _ransac_refine(
+        self,
+        H_init: np.ndarray,
+        pairs: List[CorrespondencePair],
+        inlier_thresh_m: float = 3.0,
+        n_iter: int = 30,
+    ) -> Tuple[Optional[np.ndarray], int]:
+        """
+        セマンティック対応点に対して RANSAC でインライア集合を選別し H を精緻化する。
+
+        Args:
+            H_init:          初期 H（DLT 結果）
+            pairs:           対応点ペア
+            inlier_thresh_m: インライア判定距離 [m]
+            n_iter:          RANSAC 反復数
+
+        Returns:
+            (H_best, n_inliers)
+        """
+        n = len(pairs)
+        if n < 4:
+            return None, 0
+
+        rng = np.random.default_rng(0)
+        best_H = None
+        best_n_inliers = -1
+
+        for _ in range(n_iter):
+            # 4 点をランダムサンプリング
+            idx = rng.choice(n, size=4, replace=False)
+            sub = [pairs[i] for i in idx]
+            src_s = [[p[0][0], p[0][1]] for p in sub]
+            dst_s = [[p[1][0], p[1][1]] for p in sub]
+            H_cand = self._compute_dlt(src_s, dst_s)
+            if H_cand is None:
+                continue
+
+            n_inl = self._count_inliers(H_cand, pairs, inlier_thresh_m)
+            if n_inl > best_n_inliers:
+                best_n_inliers = n_inl
+                best_H = H_cand
+
+        # 最良インライア集合で再計算
+        if best_H is not None:
+            inlier_pairs = self._get_inliers(best_H, pairs, inlier_thresh_m)
+            if len(inlier_pairs) >= 4:
+                src_f = [[p[0][0], p[0][1]] for p in inlier_pairs]
+                dst_f = [[p[1][0], p[1][1]] for p in inlier_pairs]
+                H_final = self._compute_dlt(src_f, dst_f)
+                if H_final is not None:
+                    best_H = H_final
+                    best_n_inliers = len(inlier_pairs)
+
+        return best_H, best_n_inliers
+
+    @staticmethod
+    def _count_inliers(
+        H: np.ndarray,
+        pairs: List[CorrespondencePair],
+        thresh_m: float = 3.0,
+    ) -> int:
+        """H に対してインライア数を数える。"""
+        count = 0
+        for (xi, yi), (px, py) in pairs:
+            p = H @ np.array([xi, yi, 1.0])
+            if abs(p[2]) < 1e-9:
+                continue
+            pred_x = p[0] / p[2]
+            pred_y = p[1] / p[2]
+            dist = np.sqrt((pred_x - px) ** 2 + (pred_y - py) ** 2)
+            if dist < thresh_m:
+                count += 1
+        return count
+
+    @staticmethod
+    def _get_inliers(
+        H: np.ndarray,
+        pairs: List[CorrespondencePair],
+        thresh_m: float = 3.0,
+    ) -> List[CorrespondencePair]:
+        """H に対してインライアのペアを返す。"""
+        result = []
+        for pair in pairs:
+            (xi, yi), (px, py) = pair
+            p = H @ np.array([xi, yi, 1.0])
+            if abs(p[2]) < 1e-9:
+                continue
+            pred_x = p[0] / p[2]
+            pred_y = p[1] / p[2]
+            dist = np.sqrt((pred_x - px) ** 2 + (pred_y - py) ** 2)
+            if dist < thresh_m:
+                result.append(pair)
+        return result
 
     def reset_smoothing(self) -> None:
         """平滑化状態・ガードカウンタをリセットする（シーン切り替えなどに使用）。"""

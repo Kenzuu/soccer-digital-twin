@@ -121,23 +121,130 @@ class MinimapRenderer:
     # 複合動画（元フレーム + ミニマップ 横並び）
     # ──────────────────────────────────────────────────────────────
 
+    # ──────────────────────────────────────────────────────────────
+    # カメラフレームへのオーバーレイ（Phase 2 Day 11-12）
+    # ──────────────────────────────────────────────────────────────
+
+    def draw_field_overlay(
+        self,
+        frame_bgr: np.ndarray,
+        frame_result: dict,
+    ) -> np.ndarray:
+        """
+        カメラフレームに H 品質テキストを重ね書きする。
+
+        表示内容:
+          - ホモグラフィ confidence / inlier 数
+          - セマンティック登録の使用有無
+
+        Args:
+            frame_bgr:    元カメラフレーム BGR
+            frame_result: pipeline._process_frame() の返り値
+
+        Returns:
+            オーバーレイ付き BGR 画像（元フレームと同サイズ）
+        """
+        out = frame_bgr.copy()
+
+        H_info = frame_result.get("homography")
+        if H_info is not None:
+            conf = float(H_info.get("confidence", 0.0))
+            inliers = int(H_info.get("num_inliers", 0))
+            sem_used = H_info.get("semantic", False)
+            # 背景パネル
+            cv2.rectangle(out, (8, 8), (320, 48), (0, 0, 0), -1)
+            text1 = f"H conf={conf:.2f}  inliers={inliers}"
+            text2 = "semantic" if sem_used else "classical"
+            # Phase 2 Day 13-14: 3段階カラーコーディング
+            #   conf > 0.7  → 緑 (良好)
+            #   0.4 < conf  → 黄 (注意)
+            #   conf ≤ 0.4  → 赤 (不安定)
+            if conf > 0.7:
+                color1 = (0, 220, 80)    # BGR: 緑系
+            elif conf > 0.4:
+                color1 = (0, 200, 220)   # BGR: 黄系
+            else:
+                color1 = (40, 40, 220)   # BGR: 赤系
+            cv2.putText(out, text1, (12, 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, color1, 1, cv2.LINE_AA)
+            cv2.putText(out, text2, (12, 44),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 160, 160), 1, cv2.LINE_AA)
+        else:
+            cv2.rectangle(out, (8, 8), (200, 30), (0, 0, 0), -1)
+            cv2.putText(out, "H: none", (12, 25),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (60, 60, 200), 1, cv2.LINE_AA)
+
+        return out
+
+    def draw_seg_overlay(
+        self,
+        frame_bgr: np.ndarray,
+        seg_mask: np.ndarray,
+        alpha: float = 0.4,
+    ) -> np.ndarray:
+        """
+        セグメンテーションマスクをカメラフレームに半透明で重ね書きする。
+
+        背景クラス (0) は描画しない。
+
+        Args:
+            frame_bgr: 元カメラフレーム BGR
+            seg_mask:  クラスマスク (H, W) uint8 [0..25]
+            alpha:     マスクの透明度 (0=透明, 1=不透明)
+
+        Returns:
+            オーバーレイ付き BGR 画像
+        """
+        from src.field_registration.pitch_segmentor import PitchSegmentor
+
+        seg_instance = PitchSegmentor.__new__(PitchSegmentor)
+        seg_instance.model_path = None
+        seg_instance._available = False
+
+        # 一時的にインスタンス不要な static-like メソッド get_colored_mask を使う
+        h, w = frame_bgr.shape[:2]
+        if seg_mask.shape[:2] != (h, w):
+            import cv2 as _cv2
+            seg_mask = _cv2.resize(seg_mask, (w, h), interpolation=cv2.INTER_NEAREST)
+
+        # 26色パレット（pitch_segmentor.py と同じ）
+        from src.field_registration.pitch_segmentor import _CLASS_COLORS
+        colored = np.zeros((h, w, 3), dtype=np.uint8)
+        for cls_id, color in enumerate(_CLASS_COLORS):
+            if cls_id == 0:
+                continue  # 背景は透明
+            colored[seg_mask == cls_id] = color
+
+        # 非背景ピクセルのみ alpha ブレンド
+        non_bg = (seg_mask != 0)
+        out = frame_bgr.copy().astype(np.float32)
+        out[non_bg] = (
+            (1.0 - alpha) * out[non_bg] + alpha * colored[non_bg].astype(np.float32)
+        )
+        return out.astype(np.uint8)
+
     def render_composite(
         self,
         frame_bgr: np.ndarray,
         minimap: np.ndarray,
         target_height: int = 540,
+        frame_result: Optional[dict] = None,
+        seg_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """
         元カメラフレームとミニマップを横並びにした複合画像を生成する。
 
-        レイアウト:  [  camera frame  |  minimap  ]
+        レイアウト（オーバーレイなし）:  [  camera frame  |  minimap  ]
+        レイアウト（オーバーレイあり）:  [  camera frame (+ overlay)  |  minimap  ]
 
         両方とも target_height にリサイズ（アスペクト比保持）してから横連結する。
 
         Args:
-            frame_bgr   : 元カメラフレーム（任意サイズ BGR）
-            minimap     : ミニマップ画像（BGR）
+            frame_bgr    : 元カメラフレーム（任意サイズ BGR）
+            minimap      : ミニマップ画像（BGR）
             target_height: 出力高さ [px]（デフォルト 540px）
+            frame_result : フレーム結果辞書（show_field_overlay 用）
+            seg_mask     : セグメンテーションマスク（show_seg_overlay 用）
 
         Returns:
             横並び複合 BGR 画像
@@ -148,7 +255,17 @@ class MinimapRenderer:
             new_w = max(1, int(orig_w * scale))
             return cv2.resize(img, (new_w, h), interpolation=cv2.INTER_AREA)
 
-        cam_resized = resize_to_height(frame_bgr, target_height)
+        cam = frame_bgr.copy()
+
+        # Phase 2 Day 11-12: セグメンテーションオーバーレイ（モデルあり時のみ）
+        if seg_mask is not None and self.cfg.show_seg_overlay:
+            cam = self.draw_seg_overlay(cam, seg_mask, alpha=self.cfg.seg_overlay_alpha)
+
+        # Phase 2 Day 11-12: H 品質オーバーレイ
+        if frame_result is not None and self.cfg.show_field_overlay:
+            cam = self.draw_field_overlay(cam, frame_result)
+
+        cam_resized = resize_to_height(cam, target_height)
         map_resized = resize_to_height(minimap, target_height)
 
         # 高さを揃えてから横連結（念のため再確認）
@@ -189,8 +306,10 @@ class MinimapRenderer:
         frame_bgr_sample = first.get("frame_bgr")
 
         if frame_bgr_sample is not None:
+            seg_sample = first.get("seg_mask")
             sample_composite = self.render_composite(
-                frame_bgr_sample, minimap_sample, target_height
+                frame_bgr_sample, minimap_sample, target_height,
+                frame_result=first, seg_mask=seg_sample,
             )
         else:
             logger.warning(
@@ -209,8 +328,12 @@ class MinimapRenderer:
                 minimap = self.render_frame(result)
 
             frame_bgr = result.get("frame_bgr")
+            seg_mask_frame = result.get("seg_mask")
             if frame_bgr is not None:
-                composite = self.render_composite(frame_bgr, minimap, target_height)
+                composite = self.render_composite(
+                    frame_bgr, minimap, target_height,
+                    frame_result=result, seg_mask=seg_mask_frame,
+                )
             else:
                 # frame_bgr なし: ミニマップを target_height にリサイズして代替
                 scale = target_height / minimap.shape[0]

@@ -38,7 +38,7 @@ class DetectionConfig:
 
 @dataclass
 class TrackingConfig:
-    method: str = "bytetrack"
+    method: str = "botsort"    # Day 17-18: bytetrack → botsort（外観Re-ID付き追跡）
     max_lost_frames: int = 30
 
 
@@ -51,13 +51,13 @@ class ProjectionConfig:
 
 @dataclass
 class TeamClassifierConfig:
-    """チーム分類器の設定（Phase 2 Day 7–8 拡張済み）"""
+    """チーム分類器の設定（Phase 2 Day 7–8 拡張済み / Day 15-16 DL化）"""
     n_clusters: int = 2                 # クラスタ数（ホーム/アウェイ）
     fit_frames: int = 5                 # フィッティングを開始するフレーム数
     jersey_top_ratio: float = 0.30      # ジャージ領域の上端（bbox高さの割合）
     jersey_bot_ratio: float = 0.65      # ジャージ領域の下端（bbox高さの割合）
     min_bbox_height: int = 40           # 最小bbox高さ（これ以下は特徴量抽出をスキップ）
-    hue_bins: int = 18                  # Hueヒストグラムのビン数
+    hue_bins: int = 18                  # Hueヒストグラムのビン数（HSVフォールバック用）
     # Phase 2 Day 7–8: マルチチャンネル特徴量
     use_saturation: bool = True         # Saturation チャンネルも使用（白/黒ユニフォーム対応）
     sat_bins: int = 8                   # Saturation ヒストグラムのビン数
@@ -66,6 +66,26 @@ class TeamClassifierConfig:
     shorts_bot_ratio: float = 0.90      # ショーツ領域の下端
     # Phase 2 Day 7–8: 時系列ラベル平滑化
     label_smoothing_window: int = 10    # 多数決に使う直近フレーム数（0 で無効）
+    # Phase 2 Day 15-16: DL特徴量（MobileNetV3）
+    use_dl_features: bool = True        # True: CNN特徴量, False: HSVヒストグラムにフォールバック
+    dl_device: str = "mps"             # mps / cuda / cpu
+
+
+@dataclass
+class SemanticRegistrationConfig:
+    """深層学習ベースのピッチセグメンテーション設定（Phase 2 Day 9-10）"""
+    model_path: str = "models/field_registration/train_59.pt"
+    model_input_size: Tuple[int, int] = (960, 540)   # TVCalib 標準入力サイズ (W, H)
+    num_classes: int = 29                             # train_59.pt の実際のクラス数（29）
+    device: str = "mps"                              # mps / cuda / cpu
+    min_mask_pixels: int = 200                        # ライン抽出最小ピクセル数
+    ransac_inlier_thresh_px: float = 5.0              # DLT 後 RANSAC 閾値
+    min_keypoints: int = 4                            # DLT 最小対応点数
+    confidence_min: float = 0.3                       # セグメンテーション信頼度閾値
+    arc_min_pixels: int = 100                         # 弧認識最小ピクセル数
+    use_penalty_arc: bool = True                      # ペナルティアーク左右判定
+    use_circle_half: bool = True                      # センターサークル左右判定
+    enabled: bool = True                              # セマンティック登録の有効/無効
 
 
 @dataclass
@@ -87,6 +107,10 @@ class VisualizationConfig:
     show_timestamp: bool = True
     output_format: str = "mp4"
     output_dir: str = "output/"
+    # Phase 2 Day 11-12: composite 動画への追加オーバーレイ
+    show_field_overlay: bool = True    # カメラフレームにフィールドライン + H 品質を重ね書き
+    show_seg_overlay: bool = True      # セグメンテーションマスクを重ね書き（モデルがある場合）
+    seg_overlay_alpha: float = 0.4     # セグメンテーションオーバーレイの透明度 (0–1)
 
 
 @dataclass
@@ -100,6 +124,7 @@ class PipelineConfig:
     visualization: VisualizationConfig = field(default_factory=VisualizationConfig)
     team_classifier: TeamClassifierConfig = field(default_factory=TeamClassifierConfig)
     ball_interpolator: BallInterpolatorConfig = field(default_factory=BallInterpolatorConfig)
+    semantic_registration: SemanticRegistrationConfig = field(default_factory=SemanticRegistrationConfig)
 
 
 def load_config(config_path: str | Path = "configs/pipeline.yaml") -> PipelineConfig:
@@ -119,15 +144,24 @@ def load_config(config_path: str | Path = "configs/pipeline.yaml") -> PipelineCo
     with open(config_path, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
 
+    def _to_tuple(v):
+        """リストを tuple に変換する（Tuple[int, int] フィールド対応）。"""
+        return tuple(v) if isinstance(v, list) else v
+
     cfg = PipelineConfig(
         input=InputConfig(**raw.get("input", {})),
         field_registration=FieldRegistrationConfig(**raw.get("field_registration", {})),
         detection=DetectionConfig(**{
-            k: tuple(v) if isinstance(v, list) else v
-            for k, v in raw.get("detection", {}).items()
+            k: _to_tuple(v) for k, v in raw.get("detection", {}).items()
         }),
         tracking=TrackingConfig(**raw.get("tracking", {})),
         projection=ProjectionConfig(**raw.get("projection", {})),
         visualization=VisualizationConfig(**raw.get("visualization", {})),
+        semantic_registration=SemanticRegistrationConfig(**{
+            k: _to_tuple(v) for k, v in raw.get("semantic_registration", {}).items()
+        }),
+        # Phase 2 Day 13-14: YAML から明示的に読み込む（デフォルト値の上書きのため）
+        ball_interpolator=BallInterpolatorConfig(**raw.get("ball_interpolator", {})),
+        team_classifier=TeamClassifierConfig(**raw.get("team_classifier", {})),
     )
     return cfg

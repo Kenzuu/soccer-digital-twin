@@ -31,8 +31,15 @@ class DigitalTwinPipeline:
         self._tracker = None
         self._projector = None
         self._renderer = None
-        self._team_classifier = None  # Phase 2 Day 5–6
+        self._team_classifier = None    # Phase 2 Day 5–6
         self._ball_interpolator = None  # Phase 2 Day 7–8
+        # Phase 2 Day 9-10: セマンティック登録
+        self._pitch_segmentor = None
+        self._arc_orientation_estimator = None
+        self._semantic_keypoint_extractor = None
+        self._pitch_flip: bool = False  # PTZ ロック状態（ビデオ全体で固定）
+        # Phase 2 Day 13-14: H 品質ログ分析
+        self._hq_analyzer = None
 
     @classmethod
     def from_config(cls, config_path: str = "configs/pipeline.yaml") -> "DigitalTwinPipeline":
@@ -70,6 +77,39 @@ class DigitalTwinPipeline:
         from src.detection.ball_interpolator import BallInterpolator
         self._ball_interpolator = BallInterpolator(self.cfg.ball_interpolator)
 
+        # Phase 2 Day 9-10: セマンティック登録
+        sem_cfg = self.cfg.semantic_registration
+        if sem_cfg.enabled:
+            from src.field_registration.pitch_segmentor import PitchSegmentor
+            from src.field_registration.arc_orientation import ArcOrientationEstimator
+            from src.field_registration.semantic_keypoint_extractor import (
+                SemanticKeypointExtractor,
+            )
+            self._pitch_segmentor = PitchSegmentor(
+                model_path=sem_cfg.model_path,
+                input_size=sem_cfg.model_input_size,
+                device=sem_cfg.device,
+                confidence_min=sem_cfg.confidence_min,
+            )
+            self._arc_orientation_estimator = ArcOrientationEstimator(
+                arc_min_pixels=sem_cfg.arc_min_pixels,
+                use_penalty_arc=sem_cfg.use_penalty_arc,
+                use_circle_half=sem_cfg.use_circle_half,
+            )
+            self._semantic_keypoint_extractor = SemanticKeypointExtractor(
+                min_mask_pixels=sem_cfg.min_mask_pixels,
+                ransac_inlier_thresh_px=sem_cfg.ransac_inlier_thresh_px,
+                min_keypoints=sem_cfg.min_keypoints,
+            )
+            if self._pitch_segmentor.is_available:
+                logger.info("セマンティック登録: モデル有効")
+            else:
+                logger.info("セマンティック登録: モデル未検出 → 古典的手法のみ使用")
+
+        # Phase 2 Day 13-14: H品質分析器
+        from src.field_registration.hq_analyzer import HomographyQualityAnalyzer
+        self._hq_analyzer = HomographyQualityAnalyzer()
+
         logger.info("初期化完了")
 
     def run(self, video_path: Optional[str] = None) -> None:
@@ -87,6 +127,9 @@ class DigitalTwinPipeline:
             raise FileNotFoundError(f"動画ファイルが見つかりません: {video_path}")
 
         self.initialize()
+
+        # Phase 2 Day 13-14: 最新レビュー評価を読み込んで参考表示
+        self._log_review_feedback()
 
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
@@ -144,6 +187,12 @@ class DigitalTwinPipeline:
         )
         logger.info(f"Composite 動画を保存: {composite_path}")
 
+        # Phase 2 Day 13-14: H 品質ログ出力
+        if self._hq_analyzer is not None:
+            hq_csv_path = output_dir / "hq_stats.csv"
+            self._hq_analyzer.save_csv(str(hq_csv_path))
+            self._hq_analyzer.print_summary()
+
     def _process_frame(self, frame: np.ndarray, frame_id: int, timestamp: float) -> dict:
         """
         1フレームを処理する。
@@ -165,13 +214,21 @@ class DigitalTwinPipeline:
         }
 
         # Stage 2A: ホモグラフィ推定
-        H, h_confidence, num_inliers = self._field_registrator.estimate(frame)
+        # Phase 2 Day 9-10: セマンティック登録が有効な場合は DL を優先、失敗時は古典的手法
+        H, h_confidence, num_inliers, seg_mask = self._estimate_homography_with_semantic(frame)
+        if seg_mask is not None:
+            result["seg_mask"] = seg_mask   # composite 動画オーバーレイ用 (Day 11-12)
         if H is not None:
             result["homography"] = {
                 "H": H.tolist(),
                 "confidence": float(h_confidence),
                 "num_inliers": num_inliers,
+                "semantic": seg_mask is not None,
             }
+
+        # Phase 2 Day 13-14: H 品質ログ記録
+        if self._hq_analyzer is not None:
+            self._hq_analyzer.record(frame_id, result.get("homography"))
 
         # Stage 2B: 物体検出
         raw_detections = self._detector.detect(frame)
@@ -201,6 +258,101 @@ class DigitalTwinPipeline:
         result["minimap"] = self._renderer.render_frame(result)
 
         return result
+
+
+    def _log_review_feedback(self) -> None:
+        """
+        output/review/latest_review.json が存在すれば読み込んでログ出力する。
+        開発の方向性を把握するために run() の冒頭で呼ぶ。
+        """
+        review_path = Path(self.cfg.visualization.output_dir) / "review" / "latest_review.json"
+        if not review_path.exists():
+            return
+
+        try:
+            import json
+            with open(review_path, "r", encoding="utf-8") as f:
+                review = json.load(f)
+
+            meta = review.get("metadata", {})
+            summary = review.get("summary", {})
+            overall = review.get("overall", {})
+
+            logger.info("=" * 56)
+            logger.info("📋 最新レビュー評価を参照中")
+            logger.info(f"   比較: {meta.get('comparison', '?')}  ({meta.get('timestamp', '?')[:10]})")
+
+            LABEL_MAP = {
+                "line_proj":  "投影ライン精度",
+                "pitch_ctx":  "ピッチコンテキスト",
+                "stability":  "安定性",
+                "detection":  "検出整合性",
+            }
+            SCORE_MARK = {None: " - ", 1: "⬇悪化 ", 2: "━変化なし", 3: "↗やや改善",
+                          4: "⬆改善   ", 5: "★大幅改善"}
+
+            for key, label in LABEL_MAP.items():
+                info = summary.get(key, {})
+                mean = info.get("mean")
+                mark = SCORE_MARK.get(round(mean) if mean is not None else None, "?")
+                mean_str = f"{mean:.1f}" if mean is not None else "-"
+                logger.info(f"   {label:16s}: {mean_str}/5.0  {mark}")
+
+            o_rating = overall.get("rating")
+            o_note   = overall.get("notes", "").strip()
+            logger.info(f"   {'総合評価':16s}: {o_rating or '-'}/5  {SCORE_MARK.get(o_rating, '')}")
+            if o_note:
+                logger.info(f"   コメント: {o_note[:80]}")
+            logger.info("=" * 56)
+
+        except Exception as e:
+            logger.debug(f"レビュー読み込みスキップ: {e}")
+
+    def _estimate_homography_with_semantic(
+        self, frame: np.ndarray
+    ) -> tuple:
+        """
+        セマンティック登録を試み、失敗時は古典的手法にフォールバックする。
+
+        Returns:
+            (H, confidence, num_inliers)
+        """
+        # セマンティック登録が無効 or モデル未ロードの場合は古典的手法のみ
+        if (
+            self._pitch_segmentor is None
+            or not self._pitch_segmentor.is_available
+        ):
+            H, conf, n = self._field_registrator.estimate(frame)
+            return (H, conf, n, None)
+
+        # セグメンテーション
+        seg_mask = self._pitch_segmentor.segment(frame)
+        if seg_mask is None:
+            H, conf, n = self._field_registrator.estimate(frame)
+            return (H, conf, n, None)
+
+        # PTZ 向き推定（ロック済みならキャッシュを使用）
+        if not self._arc_orientation_estimator.is_locked:
+            orientation = self._arc_orientation_estimator.estimate_orientation(seg_mask)
+            if orientation is not None:
+                self._arc_orientation_estimator.lock_orientation(orientation)
+                self._pitch_flip = (orientation == "flipped")
+
+        # セマンティックキーポイント抽出
+        pairs = self._semantic_keypoint_extractor.extract(seg_mask, pitch_flip=self._pitch_flip)
+
+        # セマンティック H 推定（対応点が不足する場合は古典的手法でフォールバック）
+        H, conf, n_inliers = self._field_registrator.estimate_from_semantic_pairs(
+            pairs, fallback_frame=frame,
+        )
+
+        result_tuple = (H, conf, n_inliers, seg_mask)
+        logger.debug(
+            f"_estimate_homography_with_semantic:"
+            f" seg_classes={len(set(seg_mask.flatten()))}"
+            f" pairs={len(pairs)} conf={conf:.2f} n_inliers={n_inliers}"
+        )
+        return result_tuple
 
 
 if __name__ == "__main__":

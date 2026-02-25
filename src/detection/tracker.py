@@ -1,6 +1,10 @@
 """
 マルチオブジェクトトラッキングモジュール（Stage 2B）
-ByteTrack（supervision 経由）を使用してフレーム間のIDを維持する。
+
+Day 17-18 DLファースト化:
+  - BoT-SORT（外観Re-ID + カルマンフィルタ）を優先使用
+  - supervision.BoTSORT が使えない場合は ByteTrack にフォールバック
+  - ByteTrack も使えない場合は単純連番IDにフォールバック
 
 COCO クラスID（1-indexed）:
   person      = 1
@@ -19,12 +23,15 @@ logger = logging.getLogger(__name__)
 
 
 class MultiObjectTracker:
-    """ByteTrack を用いたマルチオブジェクトトラッカー。
+    """BoT-SORT / ByteTrack を用いたマルチオブジェクトトラッカー。
+
+    Day 17-18 DLファースト:
+      method="botsort" → BoT-SORT（外観Re-ID + カルマンフィルタ）を優先
+      BoT-SORT 失敗時 → ByteTrack にフォールバック
+      ByteTrack 失敗時 → 単純連番IDにフォールバック
 
     PlayerDetector.detect() の出力 List[Dict] を受け取り、
     track_id フィールドを整数で埋めて返す。
-
-    supervision.ByteTracker が使えない場合は単純連番IDにフォールバックする。
     """
 
     def __init__(self, config: TrackingConfig, frame_rate: float = 30.0):
@@ -33,6 +40,7 @@ class MultiObjectTracker:
         self._tracker: Optional[Any] = None
         self._next_id: int = 1
         self._available: bool = False
+        self._tracker_type: str = "none"
         self._try_load_tracker()
 
     # ------------------------------------------------------------------
@@ -40,9 +48,36 @@ class MultiObjectTracker:
     # ------------------------------------------------------------------
 
     def _try_load_tracker(self) -> None:
-        """supervision.ByteTracker のロードを試みる。"""
+        """BoT-SORT → ByteTrack → フォールバックの順で試みる。"""
+        method = self.cfg.method.lower()
+
+        # ── BoT-SORT（DLファースト）──
+        if method == "botsort":
+            try:
+                import supervision as sv
+
+                self._tracker = sv.BoTSORT(
+                    track_activation_threshold=0.25,
+                    lost_track_buffer=self.cfg.max_lost_frames,
+                    minimum_matching_threshold=0.8,
+                    frame_rate=int(self._frame_rate),
+                    minimum_consecutive_frames=1,
+                )
+                self._available = True
+                self._tracker_type = "botsort"
+                logger.info(
+                    "BoT-SORT (supervision) を初期化しました "
+                    f"[lost_buffer={self.cfg.max_lost_frames}, fps={self._frame_rate:.1f}]"
+                )
+                return
+            except (AttributeError, Exception) as exc:
+                logger.warning(
+                    f"BoT-SORT ロード失敗 → ByteTrack にフォールバック: {exc}"
+                )
+
+        # ── ByteTrack（フォールバック1）──
         try:
-            import supervision as sv  # noqa: F401 – availability check
+            import supervision as sv  # noqa: F401
 
             self._tracker = sv.ByteTrack(
                 track_activation_threshold=0.25,
@@ -52,16 +87,18 @@ class MultiObjectTracker:
                 minimum_consecutive_frames=1,
             )
             self._available = True
+            self._tracker_type = "bytetrack"
             logger.info(
-                "ByteTracker (supervision) を初期化しました "
+                "ByteTrack (supervision) を初期化しました（BoT-SORTフォールバック） "
                 f"[lost_buffer={self.cfg.max_lost_frames}, fps={self._frame_rate:.1f}]"
             )
         except Exception as exc:
             logger.warning(
-                f"ByteTracker ロード失敗（単純連番 ID にフォールバック）: {exc}"
+                f"ByteTrack ロード失敗（単純連番 ID にフォールバック）: {exc}"
             )
             self._tracker = None
             self._available = False
+            self._tracker_type = "sequential"
 
     # ------------------------------------------------------------------
     # 公開 API
@@ -69,8 +106,13 @@ class MultiObjectTracker:
 
     @property
     def is_available(self) -> bool:
-        """ByteTracker が正常に初期化されているかどうか。"""
+        """トラッカーが正常に初期化されているかどうか。"""
         return self._available
+
+    @property
+    def tracker_type(self) -> str:
+        """使用中のトラッカー種別: 'botsort' / 'bytetrack' / 'sequential'"""
+        return self._tracker_type
 
     def update(self, detections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """検出結果にトラッキング ID を付与する。
