@@ -20,13 +20,13 @@ detection:
   model: "rf_detr"
   weights: "models/object_detection/rf_detr_base.pth"
   confidence_threshold_player: 0.5
-  confidence_threshold_ball: 0.3
+  confidence_threshold_ball: 0.2   # Day 13-14: 0.3 → 0.2 に下げてボール検出を増やす
   input_size: [640, 640]
   device: "mps"   # Mac: MPS (Apple Silicon GPU) / Linux CUDA 環境では "cuda" に変更
 
 # === トラッキング ===
 tracking:
-  method: "bytetrack"
+  method: "botsort"        # Day 17-18: bytetrack → botsort（外観Re-ID付き追跡）
   max_lost_frames: 30
 
 # === 座標変換 ===
@@ -44,6 +44,37 @@ visualization:
   show_timestamp: true
   output_format: "mp4"
   output_dir: "output/"
+  show_field_overlay: true    # カメラフレームに H 品質テキストを重ね書き（Phase 2 Day 11-12）
+  show_seg_overlay: true      # セグメンテーションマスクを重ね書き（モデルがある場合）
+  seg_overlay_alpha: 0.4
+
+# === ボール補間（Phase 2 Day 13-14）===
+ball_interpolator:
+  max_lost_frames: 15       # Day 13-14: 10 → 15 に増加（ボール軌跡の連続性向上）
+  history_size: 3
+  pitch_length_m: 105.0
+  pitch_width_m: 68.0
+  margin_m: 5.0
+
+# === セマンティック登録（Phase 2 Day 9-10）===
+semantic_registration:
+  model_path: "models/field_registration/train_59.pt"
+  model_input_size: [960, 540]
+  num_classes: 26
+  device: "mps"              # Mac: mps / Linux CUDA: "cuda" / フォールバック: "cpu"
+  min_mask_pixels: 200
+  ransac_inlier_thresh_px: 5.0
+  min_keypoints: 4
+  confidence_min: 0.3
+  arc_min_pixels: 100
+  use_penalty_arc: true
+  use_circle_half: true
+  enabled: true              # false にすると古典的手法のみ使用
+
+# === チーム分類（Phase 2 Day 15-16 DL化）===
+team_classifier:
+  use_dl_features: true    # MobileNetV3-Small CNN特徴量（False でHSVヒストグラムにフォールバック）
+  dl_device: "mps"         # mps / cuda / cpu
 
 # === 研究プラグイン（デフォルトOFF）===
 research_plugins:

@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# モデル重みファイル（大容量のため除外）
+*.pth
+*.pt
+*.onnx
+*.weights
+models/*.pth
+
+# 生成済み出力ファイル（再生成可能なため除外）
+output/*.mp4
+output/*.jpg
+output/*.png
+output/*.avi
+!output/.gitkeep
+
+# pytest キャッシュ
+.pytest_cache/
+pytest-cache-files-*/
+
+# mypy / ruff キャッシュ
+.mypy_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# 環境変数
+.env
+.env.*
